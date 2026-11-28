@@ -29,6 +29,8 @@ export async function POST(request) {
       orderId: String(body.orderId || ""),
       action: body.action,
       supplierReference: String(body.supplierReference || "").trim().slice(0, 60),
+      paymentReference: String(body.paymentReference || "").trim().slice(0, 40),
+      smdTotal: String(body.smdTotal || "").trim().slice(0, 20),
       trackingNumber: String(body.trackingNumber || "").trim().slice(0, 60),
       courier: String(body.courier || "").trim().slice(0, 60),
       actor: user.email,

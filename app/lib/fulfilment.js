@@ -1,5 +1,7 @@
 import "server-only";
 
+import { buildPurchaseOrder, rands as poRands, SMD_BENEFICIARY } from "./purchase-order";
+
 // Runs once, when an order first becomes paid. Creates the supplier order and
 // hands it to the supplier's order channel. Channels are pluggable per store:
 //   manual      - email the reseller an order pack; reseller places it on the SMD portal (today)
@@ -23,7 +25,7 @@ function addressLines(a = {}) {
   return [a.recipient, a.line1, a.line2, a.suburb, a.city, a.province, a.postalCode, a.country].filter(Boolean);
 }
 
-export async function sendEmail({ to, subject, html, replyTo, idempotencyKey }) {
+export async function sendEmail({ to, subject, html, replyTo, idempotencyKey, attachments }) {
   if (!process.env.RESEND_API_KEY) throw new Error("RESEND_API_KEY missing");
   const response = await fetch("https://api.resend.com/emails", {
     method: "POST",
@@ -32,7 +34,7 @@ export async function sendEmail({ to, subject, html, replyTo, idempotencyKey }) 
       "Content-Type": "application/json",
       ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
     },
-    body: JSON.stringify({ from: FROM, to, subject, html, reply_to: replyTo }),
+    body: JSON.stringify({ from: FROM, to, subject, html, reply_to: replyTo, ...(attachments?.length ? { attachments } : {}) }),
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(result.message || "Resend failed (" + response.status + ")");
@@ -172,8 +174,87 @@ export async function onOrderPaid(db, order, { testMode = false } = {}) {
   }
 }
 
+// Records what SMD gave us at checkout. Shared by the admin (manual) and the automated
+// SMD checkout channel, so both end in the same purchase order step.
+export async function recordSmdOrder(db, { order, supplierOrder, smdOrderNumber, paymentReference, smdTotal, actor }) {
+  const now = new Date().toISOString();
+  const raw = { ...(supplierOrder.raw_status || {}), payment_reference: String(paymentReference).trim().toUpperCase(), smd_total: Math.round(Number(smdTotal) * 100) / 100 };
+  await db.from("supplier_orders").update({ status: "submitted", supplier_order_reference: smdOrderNumber, raw_status: raw, updated_at: now }).eq("id", supplierOrder.id);
+  await db.from("orders").update({ status: "supplier_ordered", supplier_order_reference: smdOrderNumber, updated_at: now }).eq("id", order.id);
+  await logEvent(db, { order, supplierOrderId: supplierOrder.id, type: "supplier_order_placed", status: "ok", details: { supplierReference: smdOrderNumber, paymentReference: raw.payment_reference, smdTotal: raw.smd_total, actor } });
+  supplierOrder.raw_status = raw;
+}
+
+// SMD's total includes its delivery charge, so it should sit at or a little above our
+// expected incl-VAT cost. Anything outside this band is flagged before anyone pays.
+const MAX_SMD_DELIVERY = 350;
+
+export function checkSmdTotal(expected, actual) {
+  const diff = Math.round((Number(actual) - Number(expected)) * 100) / 100;
+  if (!Number(expected)) return { ok: true, diff, note: "No expected cost on record to compare against." };
+  if (diff < -0.5) return { ok: false, diff, note: `SMD total is ${poRands(-diff)} LESS than expected. Check prices before paying.` };
+  if (diff > MAX_SMD_DELIVERY) return { ok: false, diff, note: `SMD total is ${poRands(diff)} more than expected item cost - more than normal delivery. Check before paying.` };
+  return { ok: true, diff, note: diff > 0 ? `Includes ${poRands(diff)} delivery / supplier charges.` : "Matches expected cost." };
+}
+
+async function loadPurchaseOrderInputs(db, orderId) {
+  const { data: order } = await db.from("orders").select("*").eq("id", orderId).maybeSingle();
+  if (!order) throw new Error("Order not found");
+  const { data: supplierOrder } = await db.from("supplier_orders").select("*").eq("order_id", orderId).maybeSingle();
+  if (!supplierOrder) throw new Error("No supplier order for this order yet");
+  const raw = supplierOrder.raw_status || {};
+  const smdOrderNumber = supplierOrder.supplier_order_reference || order.supplier_order_reference;
+  if (!smdOrderNumber || !raw.payment_reference || !raw.smd_total) throw new Error("SMD order number, payment reference and SMD total are needed for a purchase order");
+  const ctx = await loadContext(db, order);
+  const { data: store } = await db.from("stores").select("vat_pct").eq("id", order.store_id).maybeSingle();
+  return { order, supplierOrder, raw, ctx, smdOrderNumber, vatPct: Number(store?.vat_pct ?? 15) };
+}
+
+// Builds the PCA purchase order PDF for an SMD order. Used by the admin download route,
+// and by any channel (manual today, automated SMD checkout later) once SMD has given us
+// its order number, payment reference and total.
+export async function purchaseOrderFor(db, orderId) {
+  const { order, raw, ctx, smdOrderNumber, vatPct } = await loadPurchaseOrderInputs(db, orderId);
+  return buildPurchaseOrder({
+    order, items: ctx.items, smdOrderNumber, paymentReference: raw.payment_reference, smdTotal: raw.smd_total,
+    vatPct, issuedAt: raw.po_issued_at ? new Date(raw.po_issued_at) : new Date(),
+  });
+}
+
+// Emails the purchase order with everything needed for the Stitch "Pay vendor" payout.
+// When Stitch gives us a payouts API, this is where the payout request gets created instead.
+export async function issuePurchaseOrder(db, orderId, { actor } = {}) {
+  const { order, supplierOrder, raw, ctx, smdOrderNumber } = await loadPurchaseOrderInputs(db, orderId);
+  const testMode = Boolean(raw.test);
+  const issuedAt = raw.po_issued_at || new Date().toISOString();
+  if (!raw.po_issued_at) {
+    await db.from("supplier_orders").update({ raw_status: { ...raw, po_issued_at: issuedAt } }).eq("id", supplierOrder.id);
+    raw.po_issued_at = issuedAt;
+  }
+  const po = await purchaseOrderFor(db, orderId);
+  const check = checkSmdTotal(supplierOrder.expected_total, raw.smd_total);
+  const row = (k, v) => `<tr><td style="padding:4px 12px 4px 0;color:#667085">${esc(k)}</td><td style="padding:4px 0"><b>${esc(v)}</b></td></tr>`;
+  await sendEmail({
+    to: ctx.notify,
+    subject: (testMode ? "[TEST] " : "") + (check.ok ? "" : "CHECK AMOUNT - ") + `Pay SMD ${poRands(raw.smd_total)} - ${po.number} (${smdOrderNumber})`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;color:#1d2433">
+${testMode ? '<p style="background:#fff4d6;padding:10px;border-radius:6px"><b>TEST ORDER</b> - do not pay.</p>' : ""}
+${check.ok ? "" : `<p style="background:#fde8e8;padding:10px;border-radius:6px"><b>Amount check failed:</b> ${esc(check.note)}</p>`}
+<h2 style="margin-bottom:4px">Purchase order ${esc(po.number)}</h2>
+<p style="margin-top:0">For GiftingGuru order <b>${esc(order.order_number)}</b>, placed with SMD as <b>${esc(smdOrderNumber)}</b>.</p>
+<p>Upload the attached PDF in Stitch Express &rarr; Payouts &rarr; Upload an invoice, with:</p>
+<table style="border-collapse:collapse">${row("Beneficiary", SMD_BENEFICIARY.name + " (saved)")}${row("Amount", poRands(raw.smd_total))}${row("Invoice number", raw.payment_reference)}${row("Own reference", smdOrderNumber)}${row("Document type", "Other")}</table>
+<p style="color:#667085">Expected SMD cost was ${esc(poRands(supplierOrder.expected_total))} incl VAT. ${esc(check.note)}</p>
+<p style="color:#667085">Only pay the saved SMD beneficiary (${esc(SMD_BENEFICIARY.bank)} ${esc(SMD_BENEFICIARY.account)}). If an SMD page ever shows different bank details, stop and check with SMD first.</p></div>`,
+    attachments: [{ filename: po.filename, content: Buffer.from(po.bytes).toString("base64") }],
+    idempotencyKey: "po-" + supplierOrder.id + "-" + raw.payment_reference,
+  });
+  await logEvent(db, { order, supplierOrderId: supplierOrder.id, type: "purchase_order_issued", status: check.ok ? "ok" : "check_amount", details: { po: po.number, smdOrderNumber, paymentReference: raw.payment_reference, smdTotal: raw.smd_total, diff: check.diff, actor } });
+  return { po: po.number, amountCheck: check };
+}
+
 // Called from the admin when the reseller records progress with SMD.
-export async function recordSupplierProgress(db, { orderId, action, supplierReference, trackingNumber, courier, actor }) {
+export async function recordSupplierProgress(db, { orderId, action, supplierReference, paymentReference, smdTotal, trackingNumber, courier, actor }) {
   const { data: order } = await db.from("orders").select("*").eq("id", orderId).maybeSingle();
   if (!order) throw new Error("Order not found");
   const { data: supplierOrder } = await db.from("supplier_orders").select("*").eq("order_id", orderId).maybeSingle();
@@ -184,10 +265,20 @@ export async function recordSupplierProgress(db, { orderId, action, supplierRefe
 
   if (action === "ordered") {
     if (!supplierReference) throw new Error("SMD order number is required");
-    await db.from("supplier_orders").update({ status: "submitted", supplier_order_reference: supplierReference, updated_at: now }).eq("id", supplierOrder.id);
-    await db.from("orders").update({ status: "supplier_ordered", supplier_order_reference: supplierReference, updated_at: now }).eq("id", orderId);
-    await logEvent(db, { order, supplierOrderId: supplierOrder.id, type: "supplier_order_placed", status: "ok", details: { supplierReference, actor } });
-    return { status: "supplier_ordered" };
+    const total = Number(String(smdTotal || "").replace(/[^\d.]/g, ""));
+    if (!paymentReference) throw new Error("SMD payment reference is required");
+    if (!(total > 0)) throw new Error("SMD total is required");
+    await recordSmdOrder(db, { order, supplierOrder, smdOrderNumber: supplierReference, paymentReference, smdTotal: total, actor });
+    try {
+      return { status: "supplier_ordered", ...(await issuePurchaseOrder(db, orderId, { actor })) };
+    } catch (poError) {
+      await logEvent(db, { order, supplierOrderId: supplierOrder.id, type: "purchase_order_issued", status: "failed", details: { error: poError.message, actor } });
+      return { status: "supplier_ordered", warning: "SMD order saved, but the purchase order email failed: " + poError.message + ". Use Resend PO." };
+    }
+  }
+
+  if (action === "resend_po") {
+    return { status: order.status, ...(await issuePurchaseOrder(db, orderId, { actor })) };
   }
 
   if (action === "shipped") {

@@ -15,6 +15,8 @@ function rands(v) {
 
 function OrderCard({ order, token, onDone }) {
   const [ref, setRef] = useState("");
+  const [payRef, setPayRef] = useState("");
+  const [smdTotal, setSmdTotal] = useState("");
   const [tracking, setTracking] = useState("");
   const [courier, setCourier] = useState("");
   const [busy, setBusy] = useState(false);
@@ -30,14 +32,31 @@ function OrderCard({ order, token, onDone }) {
       const response = await fetch("/api/admin/orders", {
         method: "POST",
         headers: { "content-type": "application/json", authorization: "Bearer " + token },
-        body: JSON.stringify({ orderId: order.id, action, supplierReference: ref, trackingNumber: tracking, courier }),
+        body: JSON.stringify({ orderId: order.id, action, supplierReference: ref, paymentReference: payRef, smdTotal, trackingNumber: tracking, courier }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Update failed");
+      if (result.warning) { setMsg(result.warning); return; }
+      if (result.po) { setMsg(`Purchase order ${result.po} emailed. ${result.amountCheck?.note || ""}`); if (action === "resend_po") return; }
       onDone();
     } catch (error) { setMsg(error.message); }
     finally { setBusy(false); }
   }
+
+  async function downloadPo() {
+    setBusy(true); setMsg("");
+    try {
+      const response = await fetch("/api/admin/orders/po?orderId=" + encodeURIComponent(order.id), { headers: { authorization: "Bearer " + token } });
+      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || "Could not build PO");
+      const name = (response.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "purchase-order.pdf";
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a"); link.href = url; link.download = name; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (error) { setMsg(error.message); }
+    finally { setBusy(false); }
+  }
+
+  const ready = ref.trim() && payRef.trim() && Number(String(smdTotal).replace(/[^\d.]/g, "")) > 0;
 
   return (
     <div className="field" style={{ borderTop: "1px solid #e4e7ec", paddingTop: 12 }}>
@@ -47,10 +66,21 @@ function OrderCard({ order, token, onDone }) {
       {so ? <p>Expected SMD cost: {rands(so.expected_total)} incl VAT{order.supplier_order_reference ? ` - SMD ref ${order.supplier_order_reference}` : ""}</p> : <p>Supplier order not created yet.</p>}
       {(order.status === "supplier_ready" || order.status === "paid") && so ? (
         <>
-          <label>SMD order number</label>
+          <label>SMD order number (e.g. ORD1194119)</label>
           <input value={ref} onChange={(e) => setRef(e.target.value)} disabled={busy} />
-          <button className="btn" disabled={busy || !ref} onClick={() => act("ordered")}>{busy ? "Saving..." : "Mark as ordered with SMD"}</button>
+          <label>SMD payment reference (e.g. FU4CAQMB)</label>
+          <input value={payRef} onChange={(e) => setPayRef(e.target.value)} disabled={busy} />
+          <label>SMD total to pay (incl VAT and delivery)</label>
+          <input value={smdTotal} onChange={(e) => setSmdTotal(e.target.value)} inputMode="decimal" disabled={busy} />
+          <button className="btn" disabled={busy || !ready} onClick={() => act("ordered")}>{busy ? "Saving..." : "Save SMD order and email purchase order"}</button>
         </>
+      ) : null}
+      {order.status === "supplier_ordered" && so?.raw_status?.payment_reference ? (
+        <p>
+          SMD to pay: <b>{rands(so.raw_status.smd_total)}</b>, ref <b>{so.raw_status.payment_reference}</b>{" "}
+          <button className="btn" disabled={busy} onClick={downloadPo}>Download PO</button>{" "}
+          <button className="btn" disabled={busy} onClick={() => act("resend_po")}>Resend PO email</button>
+        </p>
       ) : null}
       {order.status === "supplier_ordered" ? (
         <>
