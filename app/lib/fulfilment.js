@@ -108,14 +108,35 @@ ${testMode ? '<p style="background:#fff4d6;padding:10px;border-radius:6px"><b>TE
 <p><a href="https://www.giftingguru.co.za/admin" style="background:#1d2433;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none">Open admin to record SMD order</a> &nbsp; <a href="${esc((ctx.supplier?.base_url || "https://za.smdtechnologies.com") + "/account/login")}">SMD portal</a></p></div>`;
 }
 
+const SMD_ORDER_FUNCTION = "https://xvzupsflasjdejgkcgrt.supabase.co/functions/v1/smd-order";
+
 // Channel adapters. Each returns { status, reference? } for the supplier order.
 const channels = {
-  async manual(db, ctx, order, supplierOrder, testMode) {
+  // Places the order on the SMD portal automatically (EFT checkout). Runs in the background in
+  // Supabase; the result comes back to /api/fulfilment/smd-placed, which issues the purchase order.
+  async smd_auto(db, ctx, order, supplierOrder, testMode) {
+    if (testMode) return channels.manual(db, ctx, order, supplierOrder, testMode);
+    try {
+      if (!process.env.SMD_ORDER_TOKEN) throw new Error("SMD_ORDER_TOKEN missing");
+      const response = await fetch(SMD_ORDER_FUNCTION, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-order-token": process.env.SMD_ORDER_TOKEN },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      if (response.status !== 202) throw new Error("SMD order bot returned " + response.status + ": " + (await response.text()).slice(0, 200));
+      return { status: "pending", event: "smd_auto_order_started" };
+    } catch (error) {
+      await logEvent(db, { order, supplierOrderId: supplierOrder.id, type: "smd_auto_order_started", status: "failed", details: { error: error.message } });
+      const result = await channels.manual(db, ctx, order, supplierOrder, testMode, "Automatic SMD ordering could not start: " + error.message);
+      return result;
+    }
+  },
+  async manual(db, ctx, order, supplierOrder, testMode, reason) {
     await sendEmail({
       to: ctx.notify,
-      subject: (testMode ? "[TEST] " : "") + "Place SMD order: " + order.order_number + " (" + rands(order.total) + ")",
-      html: orderPackHtml(ctx, order, testMode),
-      idempotencyKey: "order-pack-" + supplierOrder.id,
+      subject: (testMode ? "[TEST] " : "") + (reason ? "ACTION NEEDED - " : "") + "Place SMD order: " + order.order_number + " (" + rands(order.total) + ")",
+      html: (reason ? `<p style="font-family:Arial,sans-serif;max-width:640px;margin:auto;background:#fde8e8;padding:10px;border-radius:6px"><b>Not placed automatically:</b> ${esc(reason)}</p>` : "") + orderPackHtml(ctx, order, testMode),
+      idempotencyKey: "order-pack-" + supplierOrder.id + (reason ? "-r" : ""),
     });
     return { status: "pending", event: "order_pack_sent" };
   },
@@ -179,7 +200,7 @@ export async function onOrderPaid(db, order, { testMode = false } = {}) {
 export async function recordSmdOrder(db, { order, supplierOrder, smdOrderNumber, paymentReference, smdTotal, actor }) {
   const now = new Date().toISOString();
   const raw = { ...(supplierOrder.raw_status || {}), payment_reference: String(paymentReference).trim().toUpperCase(), smd_total: Math.round(Number(smdTotal) * 100) / 100 };
-  await db.from("supplier_orders").update({ status: "submitted", supplier_order_reference: smdOrderNumber, raw_status: raw, updated_at: now }).eq("id", supplierOrder.id);
+  await db.from("supplier_orders").update({ status: "submitted", supplier_order_reference: smdOrderNumber, payment_reference: raw.payment_reference, quoted_total: raw.smd_total, raw_status: raw, updated_at: now }).eq("id", supplierOrder.id);
   await db.from("orders").update({ status: "supplier_ordered", supplier_order_reference: smdOrderNumber, updated_at: now }).eq("id", order.id);
   await logEvent(db, { order, supplierOrderId: supplierOrder.id, type: "supplier_order_placed", status: "ok", details: { supplierReference: smdOrderNumber, paymentReference: raw.payment_reference, smdTotal: raw.smd_total, actor } });
   supplierOrder.raw_status = raw;
@@ -236,10 +257,11 @@ export async function issuePurchaseOrder(db, orderId, { actor } = {}) {
   const row = (k, v) => `<tr><td style="padding:4px 12px 4px 0;color:#667085">${esc(k)}</td><td style="padding:4px 0"><b>${esc(v)}</b></td></tr>`;
   await sendEmail({
     to: ctx.notify,
-    subject: (testMode ? "[TEST] " : "") + (check.ok ? "" : "CHECK AMOUNT - ") + `Pay SMD ${poRands(raw.smd_total)} - ${po.number} (${smdOrderNumber})`,
+    subject: (testMode ? "[TEST] " : "") + (raw.smd_bank_matches === false ? "CHECK BANK DETAILS - " : "") + (check.ok ? "" : "CHECK AMOUNT - ") + `Pay SMD ${poRands(raw.smd_total)} - ${po.number} (${smdOrderNumber})`,
     html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;color:#1d2433">
 ${testMode ? '<p style="background:#fff4d6;padding:10px;border-radius:6px"><b>TEST ORDER</b> - do not pay.</p>' : ""}
 ${check.ok ? "" : `<p style="background:#fde8e8;padding:10px;border-radius:6px"><b>Amount check failed:</b> ${esc(check.note)}</p>`}
+${raw.smd_bank_matches === false ? `<p style="background:#fde8e8;padding:10px;border-radius:6px"><b>Bank details differ:</b> SMD's confirmation page showed account ${esc(raw.smd_bank_account_seen)}, not the saved ${esc(SMD_BENEFICIARY.account)}. Do NOT pay until you have confirmed with SMD by phone.</p>` : ""}
 <h2 style="margin-bottom:4px">Purchase order ${esc(po.number)}</h2>
 <p style="margin-top:0">For GiftingGuru order <b>${esc(order.order_number)}</b>, placed with SMD as <b>${esc(smdOrderNumber)}</b>.</p>
 <p>Upload the attached PDF in Stitch Express &rarr; Payouts &rarr; Upload an invoice, with:</p>
@@ -298,4 +320,32 @@ export async function recordSupplierProgress(db, { orderId, action, supplierRefe
   }
 
   throw new Error("Unknown action");
+}
+
+// Result of the automated SMD checkout (smd-order edge function).
+export async function handleSmdAutoResult(db, { orderId, placed, submitted, error }) {
+  const { data: order } = await db.from("orders").select("*").eq("id", orderId).maybeSingle();
+  if (!order) throw new Error("Order not found");
+  const { data: supplierOrder } = await db.from("supplier_orders").select("*").eq("order_id", orderId).maybeSingle();
+  if (!supplierOrder) throw new Error("No supplier order");
+  const ctx = await loadContext(db, order);
+
+  if (placed) return issuePurchaseOrder(db, orderId, { actor: "smd-order bot" });
+
+  if (submitted) {
+    // The order may exist at SMD. Never re-place it; get a human to look.
+    await sendEmail({
+      to: ctx.notify,
+      subject: "CHECK SMD NOW - " + order.order_number + " may have been placed",
+      html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;color:#1d2433"><h2>Check SMD order history</h2>
+<p>The order bot submitted GiftingGuru order <b>${esc(order.order_number)}</b> to SMD but could not confirm the result:</p><p style="background:#fde8e8;padding:10px;border-radius:6px">${esc(error || "Unknown error")}</p>
+<p>Open <a href="https://za.smdtechnologies.com/account/orders">SMD order history</a>. If the order is there (its PO number is ${esc(order.order_number)}), record its SMD order number, payment reference and total in the <a href="https://www.giftingguru.co.za/admin">GiftingGuru admin</a> and the purchase order will be emailed. Do not place it again.</p></div>`,
+      idempotencyKey: "smd-check-" + supplierOrder.id,
+    });
+    return { alerted: true };
+  }
+
+  // Nothing was submitted: fall back to the manual order pack, with the reason.
+  await channels.manual(db, ctx, order, supplierOrder, Boolean(supplierOrder.raw_status?.test), error || "Unknown error");
+  return { fallback: "manual" };
 }

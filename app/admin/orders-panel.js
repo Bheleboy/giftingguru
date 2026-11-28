@@ -63,6 +63,7 @@ function OrderCard({ order, token, onDone }) {
       <p><b>{order.order_number}</b> {test ? <b style={{ color: "#b54708" }}>TEST</b> : null} - {LABELS[order.status] || order.status} - {rands(order.total)}</p>
       <p>{c.first_name} {c.last_name} - {c.phone} - {c.email}<br />{[a.line1, a.line2, a.suburb, a.city, a.province, a.postalCode].filter(Boolean).join(", ")}</p>
       <p>{(order.order_items || []).map((i) => `${i.quantity} x ${i.sku} (${i.product_name})`).join("; ")}</p>
+      {so?.raw_status?.auto ? <p>SMD auto-order: <b>{{ placing: "placing now", submitting: "submitting", placed: "placed", failed_before_submit: "failed - place manually below", failed_after_submit: "CHECK SMD order history before doing anything", submitted_unparsed: "CHECK SMD order history before doing anything" }[so.raw_status.auto] || so.raw_status.auto}</b>{so.raw_status.auto_error ? ` - ${so.raw_status.auto_error}` : ""}</p> : null}
       {so ? <p>Expected SMD cost: {rands(so.expected_total)} incl VAT{order.supplier_order_reference ? ` - SMD ref ${order.supplier_order_reference}` : ""}</p> : <p>Supplier order not created yet.</p>}
       {(order.status === "supplier_ready" || order.status === "paid") && so ? (
         <>
