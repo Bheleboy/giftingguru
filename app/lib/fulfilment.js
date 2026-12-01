@@ -11,6 +11,9 @@ import { buildPurchaseOrder, rands as poRands, SMD_BENEFICIARY } from "./purchas
 // provider can be added later without changing any of this.
 
 const FROM = "GiftingGuru Orders <orders@send.giftingguru.co.za>";
+// Customer-facing updates go out as hello@. If Resend has not verified the root domain,
+// sendEmail falls back to FROM with replies going to hello@.
+const CUSTOMER_FROM = "GiftingGuru <hello@giftingguru.co.za>";
 const FALLBACK_NOTIFY = ["embhele@gmail.com"];
 
 function rands(value) {
@@ -25,18 +28,24 @@ function addressLines(a = {}) {
   return [a.recipient, a.line1, a.line2, a.suburb, a.city, a.province, a.postalCode, a.country].filter(Boolean);
 }
 
-export async function sendEmail({ to, subject, html, replyTo, idempotencyKey, attachments }) {
+export async function sendEmail({ to, subject, html, replyTo, idempotencyKey, attachments, from }) {
   if (!process.env.RESEND_API_KEY) throw new Error("RESEND_API_KEY missing");
-  const response = await fetch("https://api.resend.com/emails", {
+  const send = (sender, key) => fetch("https://api.resend.com/emails", {
     method: "POST",
     headers: {
       Authorization: "Bearer " + process.env.RESEND_API_KEY,
       "Content-Type": "application/json",
-      ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+      ...(key ? { "Idempotency-Key": key } : {}),
     },
-    body: JSON.stringify({ from: FROM, to, subject, html, reply_to: replyTo, ...(attachments?.length ? { attachments } : {}) }),
+    body: JSON.stringify({ from: sender, to, subject, html, reply_to: replyTo, ...(attachments?.length ? { attachments } : {}) }),
   });
-  const result = await response.json().catch(() => ({}));
+  let response = await send(from || FROM, idempotencyKey);
+  let result = await response.json().catch(() => ({}));
+  // Custom sender not allowed (domain not verified in Resend): retry from the verified sender.
+  if (!response.ok && from && from !== FROM && (response.status === 403 || /domain|verif/i.test(result.message || ""))) {
+    response = await send(FROM, idempotencyKey ? idempotencyKey + "-fb" : undefined);
+    result = await response.json().catch(() => ({}));
+  }
   if (!response.ok) throw new Error(result.message || "Resend failed (" + response.status + ")");
   return result.id;
 }
@@ -297,6 +306,29 @@ export async function recordSupplierProgress(db, { orderId, action, supplierRefe
       await logEvent(db, { order, supplierOrderId: supplierOrder.id, type: "purchase_order_issued", status: "failed", details: { error: poError.message, actor } });
       return { status: "supplier_ordered", warning: "SMD order saved, but the purchase order email failed: " + poError.message + ". Use Resend PO." };
     }
+  }
+
+  if (action === "packing") {
+    if (!customer?.email) throw new Error("No customer email on this order");
+    if (!["paid", "supplier_ready", "supplier_ordered"].includes(order.status)) throw new Error("Packing update only applies before the order ships");
+    const { data: prior } = await db.from("fulfilment_events").select("created_at").eq("order_id", orderId).eq("event_type", "customer_packing_sent").eq("status", "ok").limit(1);
+    if (prior?.length) return { status: order.status, packing: "already", message: "Packing update was already emailed to " + customer.email + " on " + new Date(prior[0].created_at).toLocaleString("en-ZA", { timeZone: "Africa/Johannesburg" }) + "." };
+    const { data: items } = await db.from("order_items").select("product_name,quantity").eq("order_id", orderId);
+    const list = (items || []).map((i) => `<li>${esc(i.product_name)}${i.quantity > 1 ? " &times; " + i.quantity : ""}</li>`).join("");
+    await sendEmail({
+      to: [customer.email],
+      from: CUSTOMER_FROM,
+      subject: (testMode ? "[TEST] " : "") + "Your GiftingGuru order " + order.order_number + " is being packed",
+      html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#1d2433"><h2 style="margin-bottom:4px">Hi ${esc(customer.first_name || "there")},</h2>
+<p>Thanks for shopping with GiftingGuru. Your order <b>${esc(order.order_number)}</b> is now being packed and prepared for dispatch.</p>
+${list ? `<ul style="padding-left:18px">${list}</ul>` : ""}
+<p>We'll email your tracking details as soon as it ships. If you have any questions, just reply to this email.</p>
+<p>Warm regards,<br>The GiftingGuru Team</p></div>`,
+      replyTo: "hello@giftingguru.co.za",
+      idempotencyKey: "order-packing-" + order.id,
+    });
+    await logEvent(db, { order, supplierOrderId: supplierOrder.id, type: "customer_packing_sent", status: "ok", details: { to: customer.email, actor } });
+    return { status: order.status, packing: "sent", message: "Packing update emailed to " + customer.email + "." };
   }
 
   if (action === "resend_po") {

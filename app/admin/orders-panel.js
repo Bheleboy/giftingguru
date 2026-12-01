@@ -37,6 +37,7 @@ function OrderCard({ order, token, onDone }) {
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Update failed");
       if (result.warning) { setMsg(result.warning); return; }
+      if (result.packing) { setMsg(result.message); return; }
       if (result.po) { setMsg(`Purchase order ${result.po} emailed. ${result.amountCheck?.note || ""}`); if (action === "resend_po") return; }
       onDone();
     } catch (error) { setMsg(error.message); }
@@ -82,6 +83,9 @@ function OrderCard({ order, token, onDone }) {
           <button className="btn" disabled={busy} onClick={downloadPo}>Download PO</button>{" "}
           <button className="btn" disabled={busy} onClick={() => act("resend_po")}>Resend PO email</button>
         </p>
+      ) : null}
+      {["paid", "supplier_ready", "supplier_ordered"].includes(order.status) && c.email ? (
+        <p><button className="btn" disabled={busy} onClick={() => act("packing")}>{busy ? "Sending..." : "Email customer: order is being packed"}</button></p>
       ) : null}
       {order.status === "supplier_ordered" ? (
         <>
