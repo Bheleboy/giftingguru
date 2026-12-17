@@ -1,5 +1,6 @@
 import "./globals.css";
 import TrackingScripts from "./tracking-scripts";
+import ClosureNotice from "./closure-notice";
 
 const SITE = "https://www.giftingguru.co.za";
 
@@ -43,5 +44,5 @@ const siteLd = {
 export default function RootLayout({ children }) {
   return <html lang="en-ZA"><body>
     <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(siteLd).replaceAll("<", "\\u003c") }} />
-    {children}<TrackingScripts /></body></html>;
+    <div id="site-root">{children}</div><ClosureNotice /><TrackingScripts /></body></html>;
 }
