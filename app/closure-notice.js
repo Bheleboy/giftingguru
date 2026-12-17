@@ -7,7 +7,9 @@ import { usePathname } from "next/navigation";
 const CLOSURE_REOPENING_DATE = "2027-01-20";
 const CONFIRM_LABEL = "I understand anything ordered now will only be attended to after 20 January 2027.";
 
-function isClosureActive(now = new Date()) {
+const ACK_KEY = "gg-closure-ack";
+
+function johannesburgDate(now = new Date()) {
   const parts = new Intl.DateTimeFormat("en-ZA", {
     timeZone: "Africa/Johannesburg",
     year: "numeric",
@@ -15,7 +17,27 @@ function isClosureActive(now = new Date()) {
     day: "2-digit",
   }).formatToParts(now);
   const get = (type) => parts.find((part) => part.type === type)?.value ?? "";
-  return `${get("year")}-${get("month")}-${get("day")}` < CLOSURE_REOPENING_DATE;
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+function isClosureActive(now = new Date()) {
+  return johannesburgDate(now) < CLOSURE_REOPENING_DATE;
+}
+
+function alreadyAcknowledgedToday() {
+  try {
+    return window.localStorage.getItem(ACK_KEY) === johannesburgDate();
+  } catch {
+    return false;
+  }
+}
+
+function rememberAcknowledgementToday() {
+  try {
+    window.localStorage.setItem(ACK_KEY, johannesburgDate());
+  } catch {
+    // Storage blocked: the notice will simply show again next visit.
+  }
 }
 
 const overlay = {
@@ -46,9 +68,9 @@ export default function ClosureNotice() {
   const [open, setOpen] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
 
-  // Decide on every mount (every page load). Nothing is stored, so the notice returns on each visit.
+  // Show once per day (Johannesburg date). Acknowledging stores today's date only.
   useEffect(() => {
-    setOpen(isClosureActive());
+    setOpen(isClosureActive() && !alreadyAcknowledgedToday());
   }, []);
 
   // Keep the store behind the notice unreachable by mouse, touch and keyboard until confirmed.
@@ -88,7 +110,10 @@ export default function ClosureNotice() {
         <button
           type="button"
           disabled={!confirmed}
-          onClick={() => setOpen(false)}
+          onClick={() => {
+            rememberAcknowledgementToday();
+            setOpen(false);
+          }}
           style={{
             width: "100%",
             height: 46,
