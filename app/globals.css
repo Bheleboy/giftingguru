@@ -2395,10 +2395,11 @@ body {
   .hubpic { height: 120px; }
   .hubheadin nav { gap: 14px; font-size: 14px; }
 }
-.footbrowse { max-width: 1280px; margin: 0 auto; padding: 32px 24px 8px; display: grid; grid-template-columns: 1fr 1fr; gap: 28px; border-bottom: 1px solid #e7e7e8; }
+.footbrowse { max-width: 1280px; margin: 0 auto; padding: 32px 24px 28px; display: grid; grid-template-columns: 2fr 1fr; gap: 40px; border-bottom: 1px solid #e7e7e8; }
 .footbrowse h4 { margin: 0 0 10px; }
-.footbrowse .seolinks a { opacity: 0.85; }
-.footbrowse .seolinks a:hover { opacity: 1; }
+.footbrowse .seolinks { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
+.footbrowse .seolinks a { color: #26262a; font-size: 13px; line-height: 1; padding: 8px 12px; border: 1px solid #e0e0e3; border-radius: 999px; background: #fff; text-decoration: none; white-space: nowrap; }
+.footbrowse .seolinks a:hover { border-color: #26262a; }
 @media (max-width: 760px) { .footbrowse { grid-template-columns: 1fr; } }
 a.title { display: block; color: inherit; }
 .showcard a { color: inherit; }
